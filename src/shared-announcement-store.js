@@ -82,6 +82,15 @@ export const sharedStore = {
   get(id, sourceId, userId) {
     return sqlite.prepare('SELECT * FROM shared_announcement_drafts WHERE id = ? AND source_id = ? AND user_id = ?').get(id, sourceId, userId);
   },
+  /** A draft by id for its creator alone, wherever they press its button (group or private chat). */
+  ownedBy(id, userId) {
+    return sqlite.prepare('SELECT * FROM shared_announcement_drafts WHERE id = ? AND user_id = ?').get(id, userId);
+  },
+  /** The person's drafts still waiting for confirmation, newest first. */
+  pendingFor(userId, now = Date.now()) {
+    return sqlite.prepare("SELECT * FROM shared_announcement_drafts WHERE user_id = ? AND status = 'ready' AND expires_at > ? ORDER BY created_at DESC")
+      .all(userId, new Date(now).toISOString());
+  },
   latest(sourceId, userId) {
     return sqlite.prepare("SELECT * FROM shared_announcement_drafts WHERE source_id = ? AND user_id = ? AND expires_at > ? AND status IN ('processing','ready','failed') ORDER BY created_at DESC LIMIT 1")
       .get(sourceId, userId, new Date().toISOString());

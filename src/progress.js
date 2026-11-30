@@ -31,10 +31,13 @@ function prune() {
   }
 }
 
-export function createJob() {
+export function createJob(ownerId = null) {
   prune();
   const job = {
     id: crypto.randomBytes(12).toString('hex'),
+    // Who may pull the result into a LINE chat with 查看結果 (a free reply).
+    ownerId,
+    resultMessages: null,
     stage: 'collecting',
     stageSince: Date.now(),
     startedAt: Date.now(),
@@ -53,6 +56,14 @@ export function createJob() {
 
 export function getJob(id) {
   return jobs.get(id) || null;
+}
+
+/** The person's most recent job still in memory, for a typed 查看結果. */
+export function latestJobFor(ownerId) {
+  if (!ownerId) return null;
+  let latest = null;
+  for (const job of jobs.values()) if (job.ownerId === ownerId && (!latest || job.startedAt > latest.startedAt)) latest = job;
+  return latest;
 }
 
 /**
@@ -130,10 +141,8 @@ export function getJobView(id, collectWindowMs) {
     elapsedSeconds: Math.round((now - job.startedAt) / 1000),
     remainingSeconds: Math.round(remainingSeconds(job, collectWindowMs)),
     finished: Boolean(job.finishedAt),
-    // What was sent privately to the person who pressed the button, shown again here
-    // in case that push failed (they have not added the bot as a friend).
+    // The same result the person pulls into LINE with 查看結果, readable here too.
     resultTexts: job.result_texts || [],
-    links: job.links || [],
-    delivered: job.delivered ?? null
+    links: job.links || []
   };
 }

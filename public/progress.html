@@ -142,7 +142,7 @@
       <li class="step" data-stage="collecting"><span class="dot"></span>等待其他照片<span class="detail"></span></li>
       <li class="step" data-stage="loading"><span class="dot"></span>載入 AI 模型<span class="detail"></span></li>
       <li class="step" data-stage="recognizing"><span class="dot"></span>AI 辨識中<span class="detail"></span></li>
-      <li class="step" data-stage="done"><span class="dot"></span>結果私訊給你<span class="detail"></span></li>
+      <li class="step" data-stage="done"><span class="dot"></span>完成，回 LINE 點「查看結果」<span class="detail"></span></li>
     </ol>
 
     <div class="notice" id="notice" role="status"></div>
@@ -265,9 +265,7 @@
       notice.className = 'notice';
       if (view.stage === 'done') {
         notice.classList.add('show', 'ok');
-        notice.textContent = view.delivered === false
-          ? `✅ 已辨識為「${view.resultLabel}」。私訊沒有送達（請先加「醫院群組助手」為好友），結果在下方。`
-          : `✅ 已辨識為「${view.resultLabel}」，結果已私訊給你，下方也可以直接操作。`;
+        notice.textContent = `✅ 已辨識為「${view.resultLabel}」。結果在下方；也可以回 LINE 點「查看結果」，讓機器人把結果傳到聊天室。`;
       } else if (view.stage === 'failed') {
         notice.classList.add('show', 'bad');
         notice.textContent = `❌ ${view.error || '辨識失敗'}`;

@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import { db } from './db.js';
 import { offerImage, chooseImage, cancelImages, expectCaseTable, REUPLOAD_MINUTES } from './image-choice.js';
 import { analyzeCaseImage, analyzeMultipleImages, modelLabel, isModelLoaded } from './ai.js';
-import { createJob, updateJob, trackModelStage } from './progress.js';
+import { createJob, updateJob, trackModelStage, getJob, latestJobFor, STAGES } from './progress.js';
 import { medbaseCommand, medbaseEnabled, MEDBASE_APP_URL, selfPayCommand, getNpNames } from './medbase.js';
 import { selfPayPage } from './self-pay.js';
 import { parseLeaveMessage } from './leave-message.js';
@@ -107,10 +107,10 @@ async function pushCost(to) {
  * logged with why it was sent. LINE bills one per recipient however many
  * message objects one request carries, so a group costs its member count.
  */
-export async function pushMessage(to, messages, reason = '其他') {
+export async function pushMessage(to, messages, reason = '其他', { retryKey } = {}) {
   const list = sendable(messages);
   if (!list.length) return false;
-  const result = await sendPush(to, list);
+  const result = await sendPush(to, list, retryKey);
   const ok = result === true;
   const cost = ok ? await pushCost(to).catch(() => null) : null;
   try { db.push_log.add({ reason, target: to, messages: list.length, cost, ok, error: ok ? null : result }); }
@@ -118,14 +118,18 @@ export async function pushMessage(to, messages, reason = '其他') {
   return ok;
 }
 
-/** Returns true when LINE accepted the push, otherwise the error text. */
-async function sendPush(to, messages) {
+/**
+ * Returns true when LINE accepted the push, otherwise the error text. With a
+ * retry key, a 409 that names an accepted request means an earlier try got through.
+ */
+async function sendPush(to, messages, retryKey) {
   try {
     const response = await fetch('https://api.line.me/v2/bot/message/push', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}`
+        'Authorization': `Bearer ${LINE_CHANNEL_ACCESS_TOKEN}`,
+        ...(retryKey ? { 'X-Line-Retry-Key': retryKey } : {})
       },
       body: JSON.stringify({
         to,
@@ -133,6 +137,7 @@ async function sendPush(to, messages) {
       })
     });
 
+    if (retryKey && response.status === 409 && response.headers.get('x-line-accepted-request-id')) return true;
     if (!response.ok) {
       const errorText = await response.text();
       console.error(`LINE push error to ${to}:`, errorText);
@@ -169,6 +174,16 @@ export async function getGroupMemberCount(groupId) {
   return (await lineGet(path))?.count ?? null;
 }
 
+
+/**
+ * A link that opens the 1:1 chat with the bot with `text` typed in, so the
+ * person's own message gets a free reply there. null when LINE does not answer.
+ */
+let basicIdCache = null;
+export async function privateChatLink(text) {
+  basicIdCache ||= (await lineGet('/v2/bot/info'))?.basicId || null;
+  return basicIdCache ? `https://line.me/R/oaMessage/${encodeURIComponent(basicIdCache)}/?${encodeURIComponent(text)}` : null;
+}
 /** This month's push quota: { limit, used } (limit null when unlimited). */
 export async function getPushQuota() {
   const [quota, usage] = await Promise.all([lineGet('/v2/bot/message/quota'), lineGet('/v2/bot/message/quota/consumption')]);
@@ -754,18 +769,46 @@ function resultLinks(messages) {
  * progress page shows the same text and links, in case the private push fails
  * because the person has not added the bot as a friend.
  */
-async function sendResult(session, sourceId, messages, reason) {
+function sendResult(session, sourceId, messages) {
   const list = Array.isArray(messages) ? messages : [messages];
   session.job.result_texts = list.map(m => m.text || m.altText).filter(Boolean);
   session.job.links = resultLinks(list);
-  session.job.delivered = await pushMessage(session.userId || sourceId, list, reason);
+  session.job.resultMessages = list;
 }
 
-/** Downloads the photos and runs recognition for `sourceId`; the result goes to `userId`. */
+export const VIEW_RESULT_COMMAND = '查看結果';
+const viewResultQuickReply = jobId => ({ items: [
+  { type: 'action', action: { type: 'postback', label: '📋 查看結果', data: `viewresult:${jobId}`, displayText: VIEW_RESULT_COMMAND } }
+] });
+
+/**
+ * Results are pulled, not pushed: the person taps 查看結果 (or types it) and
+ * the result comes back as a reply, which costs no push quota.
+ */
+export function viewResultReply(job, chatId, userId) {
+  if (!job) return { type: 'text', text: '找不到這次的辨識結果（超過 1 小時或伺服器重啟過）。已建立的公告和行程可在注意事項、行事曆查看。' };
+  if (job.ownerId && job.ownerId !== userId) return { type: 'text', text: '只有按下辨識按鈕的人可以查看這次結果。' };
+  if (!job.resultMessages) {
+    return { type: 'text', text: `還在處理中（${STAGES[job.stage] || job.stage}），請稍候再點「查看結果」。\n即時進度：${BASE_URL}/progress.html?job=${job.id}`, quickReply: viewResultQuickReply(job.id) };
+  }
+  const messages = [...job.resultMessages];
+  // A corrected case table is expected in whichever chat the result was opened.
+  if (job.caseReupload) {
+    expectCaseTable(chatId, job.caseReupload.userId, job.caseReupload.targetId);
+    messages.push(caseReuploadMessage());
+  }
+  return messages.slice(0, 5);
+}
+
+/** Downloads the photos and runs recognition for `sourceId`; the result waits for `userId` to pull it. */
 async function startImageJob(replyToken, sourceId, userId, ids, announcementOnly, intro) {
   const sessionKey = imageSessionKey(sourceId, userId);
-  const job = createJob();
-  await replyMessage(replyToken, { type: 'text', text: `${intro}\n點開查看即時進度與結果：\n${BASE_URL}/progress.html?job=${job.id}` });
+  const job = createJob(userId);
+  await replyMessage(replyToken, {
+    type: 'text',
+    text: `${intro}\n完成後請點下方「📋 查看結果」（或輸入「查看結果」）取得結果。\n即時進度：${BASE_URL}/progress.html?job=${job.id}`,
+    quickReply: viewResultQuickReply(job.id)
+  });
   try {
     const buffers = [];
     for (const id of ids) {
@@ -778,8 +821,8 @@ async function startImageJob(replyToken, sourceId, userId, ids, announcementOnly
     imageGroupSessions.set(jobKey, { buffers, messageIds: ids, job, announcementOnly, userId });
     await triggerBatchProcess(sourceId, jobKey);
   } catch (error) {
+    job.resultMessages = [{ type: 'text', text: '圖片讀取失敗，請重新傳送並選擇新增公告。' }];
     updateJob(job, { stage: 'failed', error: error.message });
-    await pushMessage(userId, { type: 'text', text: '圖片讀取失敗，請重新傳送並選擇新增公告。' }, '圖片讀取失敗');
   }
 }
 
@@ -790,7 +833,7 @@ async function triggerBatchProcess(sourceId, sessionKey) {
   imageGroupSessions.delete(sessionKey);
   imageUploadIntents.delete(sessionKey);
   if (!featureEnabled(sourceId, 'image_ai')) {
-    await sendResult(session, sourceId, disabledMessage('image_ai'), '功能關閉提示');
+    sendResult(session, sourceId, disabledMessage('image_ai'));
     updateJob(session.job, { stage: 'done', resultLabel: '功能已關閉' });
     return;
   }
@@ -803,7 +846,7 @@ async function triggerBatchProcess(sourceId, sessionKey) {
         return true;
       });
     if (!unique.length) {
-      await sendResult(session, sourceId, { type: 'text', text: `♻️ 這些圖片已建立過公告，已略過，未重複新增。\n公告目錄：https://liff.line.me/${LIFF_NOTES_ID}?groupId=${sourceId}` }, '圖片重複略過');
+      sendResult(session, sourceId, { type: 'text', text: `♻️ 這些圖片已建立過公告，已略過，未重複新增。\n公告目錄：https://liff.line.me/${LIFF_NOTES_ID}?groupId=${sourceId}` });
       updateJob(session.job, { stage: 'done', resultLabel: '已略過重複圖片' });
       return;
     }
@@ -836,7 +879,7 @@ async function triggerBatchProcess(sourceId, sessionKey) {
     stage.stop();
 
     if (!featureEnabled(sourceId, 'image_ai')) {
-      await sendResult(session, sourceId, disabledMessage('image_ai'), '功能關閉提示');
+      sendResult(session, sourceId, disabledMessage('image_ai'));
       updateJob(job, { stage: 'done', resultLabel: '功能已關閉' });
       return;
     }
@@ -962,11 +1005,8 @@ async function triggerBatchProcess(sourceId, sessionKey) {
         const names = new Map(db.line_groups.getAll().map(g => [g.line_group_id, g.group_name]));
         resultMessages.push({ type: 'text', text: `♻️ 這張取代了先前上傳的 ${tableDate} 分配表，以下群組不在新表上，已取消轉發舊圖：\n${[...new Set(dropped)].map(id => `• ${names.get(id) || id}`).join('\n')}` });
       }
-      // The result is sent to the uploader's own chat; a photo sent back there is the corrected table.
-      if (session.userId) {
-        expectCaseTable(session.userId, session.userId, sourceId);
-        resultMessages.push(caseReuploadMessage());
-      }
+      // When the uploader opens the result, a photo sent back to that chat is the corrected table.
+      if (session.userId) job.caseReupload = { userId: session.userId, targetId: sourceId };
     } else {
       // --- 🔴 UNKNOWN/OTHER Pipeline ---
       resultMessages.push({
@@ -976,15 +1016,15 @@ async function triggerBatchProcess(sourceId, sessionKey) {
     }
 
     const RESULT_LABELS = { WARD_NOTE: '病房公告', CALENDAR: '行事曆', CASE_TABLE: 'Case 分配表' };
-    await sendResult(session, sourceId, resultMessages, '圖片辨識結果');
+    sendResult(session, sourceId, resultMessages);
     updateJob(job, { stage: 'done', resultLabel: RESULT_LABELS[ocrResult.type] || '無法辨識' });
   } catch (error) {
     stage.stop();
     console.error('Error processing batch images:', error);
-    await sendResult(session, sourceId, {
+    sendResult(session, sourceId, {
       type: "text",
       text: `❌ 圖片整併分析失敗，錯誤原因：${error.message}`
-    }, '圖片辨識失敗');
+    });
     updateJob(job, { stage: 'failed', error: error.message });
   }
 }
@@ -1000,7 +1040,7 @@ export async function handleWebhookEvent(event) {
   }
   if (event.type === 'message' && event.message?.type === 'text' && SHARED_COMMANDS.includes(event.message.text.trim())) {
     await handleSharedCommand(event.message.text.trim(), sourceIdForGate, event.source?.userId, {
-      reply: messages => replyMessage(event.replyToken, messages), push: (to, m) => pushMessage(to, m, '整理公告預覽')
+      reply: messages => replyMessage(event.replyToken, messages)
     });
     return;
   }
@@ -1048,7 +1088,19 @@ export async function handleWebhookEvent(event) {
       return;
     }
     await startImageJob(event.replyToken, sourceId, event.source.userId, choice.ids, choice.announcementOnly,
-      `已開始處理 ${choice.ids.length} 張圖片，完成後結果會私訊給按下按鈕的人（需先加「醫院群組助手」為好友）。`);
+      `已開始處理 ${choice.ids.length} 張圖片。`);
+    return;
+  }
+
+  // 查看結果 (button or typed): the image result comes back as a free reply.
+  const viewChat = event.source?.groupId || event.source?.roomId || event.source?.userId;
+  if (event.type === 'postback' && event.postback?.data?.startsWith('viewresult:')) {
+    const job = getJob(event.postback.data.slice('viewresult:'.length));
+    await replyMessage(event.replyToken, viewResultReply(job, viewChat, event.source?.userId));
+    return;
+  }
+  if (event.type === 'message' && event.message?.type === 'text' && event.message.text.trim() === VIEW_RESULT_COMMAND && event.source?.userId) {
+    await replyMessage(event.replyToken, viewResultReply(latestJobFor(event.source.userId), viewChat, event.source.userId));
     return;
   }
 

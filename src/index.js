@@ -22,6 +22,8 @@ import { getGroupMemberCount, getPushQuota } from './line.js';
 import { FEATURES, isFeatureKey, effectiveFeatures, featureEnabled } from './features.js';
 import { startReviewAi, reviewAiStatus, startDraftAi, draftAiStatus } from './review-ai.js';
 import { withExpiry, parseExpiry } from './note-expiry.js';
+import { handleSharedPostback, sharedPreview, groupLabel } from './shared-announcement.js';
+import { sharedStore } from './shared-announcement-store.js';
 
 dotenv.config();
 
@@ -241,6 +243,24 @@ app.post('/api/note-reviews/:id/organize', async c => {
   return result ? c.json(result, 202) : c.json({ error: '公告已處理或到期' }, 404);
 });
 app.get('/api/note-reviews/:id/organize', c => c.json(reviewAiStatus(c.req.param('id'))));
+
+// 「整理公告」drafts waiting for their creator, so they can be confirmed here
+// even when the LINE preview push did not go out.
+app.get('/api/shared-drafts', c => c.json(sharedStore.pendingFor(c.get('lineUserId')).map(row => {
+  const groupName = groupLabel(row.source_id);
+  return { id: row.id, group_id: row.source_id, group_name: groupName, created_at: row.created_at, expires_at: row.expires_at,
+    preview: sharedPreview(row).map(m => m.text).join('') };
+})));
+app.post('/api/shared-drafts/:id', async c => {
+  const { mode } = await c.req.json().catch(() => ({}));
+  if (!['all', 'calendar', 'note', 'cancel'].includes(mode)) return c.json({ error: '無效操作' }, 400);
+  const user = c.get('lineUserId');
+  let message;
+  // Same path as the private-chat button: the creator acts on the draft's own group.
+  await handleSharedPostback(`sharednotice:${c.req.param('id')}:${mode}`, user, user, m => { message = m; });
+  const text = (Array.isArray(message) ? message[0] : message)?.text || '';
+  return text.startsWith('尚未新增') ? c.json({ error: text }, 409) : c.json({ text });
+});
 app.post('/api/note-reviews/:id/resolve', async c => {
   const { action, draft } = await c.req.json().catch(() => ({}));
   if (!['approve', 'dismiss'].includes(action)) return c.json({ error: '無效操作' }, 400);

@@ -10,11 +10,13 @@ const { db } = await import('../src/db.js');
 const { pushMessage } = await import('../src/line.js');
 
 const realFetch = globalThis.fetch;
-function fakeLine({ pushOk = true, members = 12 } = {}) {
+function fakeLine({ pushOk = true, members = 12, pushStatus } = {}) {
   const calls = [];
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, options) => {
     calls.push(String(url));
     if (String(url).endsWith('/message/push')) {
+      calls.push(options.headers['X-Line-Retry-Key'] || '');
+      if (pushStatus) return pushStatus();
       return pushOk ? new Response('{}', { status: 200 }) : new Response('{"message":"quota exceeded"}', { status: 429 });
     }
     if (String(url).includes('/members/count')) return Response.json({ count: members });
@@ -52,4 +54,14 @@ test('a private push costs one; a rejected push is logged as failed and not bill
   assert.equal(failed.ok, false);
   assert.equal(failed.cost, null);
   assert.match(failed.error, /429/);
+});
+
+test('a retried push that LINE already accepted counts as sent', async () => {
+  const calls = fakeLine({ pushStatus: () => new Response('{}', { status: 409, headers: { 'x-line-accepted-request-id': 'r1' } }) });
+  let ok;
+  try { ok = await pushMessage('U' + 'd'.repeat(32), { type: 'text', text: 'x' }, '整理公告提醒', { retryKey: 'key-1' }); }
+  finally { globalThis.fetch = realFetch; }
+  assert.equal(ok, true);
+  assert.ok(calls.includes('key-1'));
+  assert.equal(db.push_log.recent(1)[0].reason, '整理公告提醒');
 });

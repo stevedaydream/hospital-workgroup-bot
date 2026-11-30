@@ -80,11 +80,18 @@ test('draft validation and reminder times never invent missing times or accept i
 });
 
 test('organize produces preview only; authorized confirmation atomically creates once; reminder retries and deletion work', async () => {
-  const replies = [], pushes = [];
+  const replies = [];
   collectShared('Cflow', 'Uflow', text('flow-message'));
-  const services = { reply: async m => replies.push(m), push: async (_, m) => pushes.push(m), organize: async () => draft(), materialize: async () => '課程' };
+  const services = { reply: async m => replies.push(m), organize: async () => draft(), materialize: async () => '課程' };
   await handleSharedCommand('整理公告', 'Cflow', 'Uflow', services);
-  await waitFor(() => pushes.length > 0);
+  assert.equal(replies[0].quickReply.items[0].action.text, '查看公告草稿', 'the start reply offers a one-tap pull');
+  await waitFor(() => sharedStore.latest('Cflow', 'Uflow')?.status === 'ready');
+  // Nothing is pushed: the draft comes back as a reply when asked for.
+  await handleSharedCommand('查看公告草稿', 'Cflow', 'Uflow', services);
+  assert.match(replies.at(-1).at(-1).text, /公告草稿|提醒規則/);
+  assert.equal(replies.at(-1).at(-1).quickReply.items[0].action.label, '確認含提醒');
+  assert.deepEqual(sharedStore.pendingFor('Uflow').map(r => r.source_id), ['Cflow'], 'the notes page lists the waiting draft for its creator');
+  assert.equal(sharedStore.pendingFor('Uintruder').length, 0);
   const row = sharedStore.latest('Cflow', 'Uflow');
   assert.equal(row.status, 'ready');
   assert.equal(sqlite.prepare('SELECT count(*) n FROM general_notes').get().n, 0);
@@ -93,8 +100,12 @@ test('organize produces preview only; authorized confirmation atomically creates
   assert.match(replies.at(-1).text, /原傳送者/);
   await handleSharedPostback(`sharednotice:${row.id}:all`, 'Cwrong', 'Uflow', services.reply);
   assert.match(replies.at(-1).text, /原傳送者/);
-  await handleSharedPostback(`sharednotice:${row.id}:all`, 'Cflow', 'Uflow', services.reply);
+  await handleSharedPostback(`sharednotice:${row.id}:all`, 'Uintruder', 'Uintruder', services.reply);
+  assert.match(replies.at(-1).text, /原傳送者/);
+  // Confirmed from the private preview, the draft still lands in its own group.
+  await handleSharedPostback(`sharednotice:${row.id}:all`, 'Uflow', 'Uflow', services.reply);
   assert.match(replies.at(-1).text, /1 筆行程及 2 筆提醒/);
+  assert.equal(sharedStore.pendingFor('Uflow').length, 0, 'a confirmed draft leaves the list');
   assert.match(replies.at(-1).text, /行事曆：https:\/\/liff\.line\.me\/[^\s]+\?groupId=Cflow/);
   await handleSharedPostback(`sharednotice:${row.id}:all`, 'Cflow', 'Uflow', services.reply);
   assert.match(replies.at(-1).text, /未重複建立/);
@@ -112,9 +123,9 @@ test('organize produces preview only; authorized confirmation atomically creates
 });
 
 test('cancellation blocks late AI, failure publishes nothing, and disabled features are checked on confirmation', async () => {
-  const replies = [], pushes = [];
+  const replies = [];
   let complete;
-  const services = { reply: async m => replies.push(m), push: async (_, m) => pushes.push(m), materialize: async () => 'data', organize: () => new Promise(resolve => { complete = resolve; }) };
+  const services = { reply: async m => replies.push(m), materialize: async () => 'data', organize: () => new Promise(resolve => { complete = resolve; }) };
   collectShared('Ccancel', 'U', text('cancel-message'));
   await handleSharedCommand('整理公告', 'Ccancel', 'U', services);
   await waitFor(() => complete);
@@ -122,12 +133,11 @@ test('cancellation blocks late AI, failure publishes nothing, and disabled featu
   await handleSharedCommand('取消整理公告', 'Ccancel', 'U', services);
   complete(draft()); await tick(); await tick();
   assert.equal(sharedStore.get(row.id, 'Ccancel', 'U').status, 'cancelled');
-  assert.equal(pushes.length, 0);
   collectShared('Cfailed', 'U', text('failed-message'));
   await handleSharedCommand('整理公告', 'Cfailed', 'U', { ...services, materialize: async () => { throw new Error('檔案需要權限'); } });
-  await waitFor(() => pushes.length);
-  assert.equal(sharedStore.latest('Cfailed', 'U').status, 'failed');
-  assert.match(pushes[0][0].text, /檔案需要權限/);
+  await waitFor(() => sharedStore.latest('Cfailed', 'U')?.status === 'failed');
+  await handleSharedCommand('查看公告草稿', 'Cfailed', 'U', services);
+  assert.match(replies.at(-1)[0].text, /檔案需要權限/);
   const created = sharedStore.begin('Cdisabled', 'U', 'key');
   sharedStore.ready(created.row.id, draft());
   db.group_features.save('Cdisabled', { calendar: false }, 'test');

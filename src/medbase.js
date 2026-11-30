@@ -232,6 +232,18 @@ export async function medbaseCommand(text, source, on = () => true) {
     if (!on('my_schedule')) return disabledFeatureMessage('my_schedule');
     const me = userId && db.medbase_links.get(userId);
     if (!me) return { type: 'text', text: linkHelp() };
+    // Asked in a group: a person's shifts are their own business. Rather than a
+    // billed private push, hand them a one-tap link that asks again in the 1:1
+    // chat, where the answer is a free reply. Imported lazily: line.js imports this module.
+    if (source.type !== 'user') {
+      const { privateChatLink } = await import('./line.js');
+      const uri = await privateChatLink('我的班');
+      if (!uri) return { type: 'text', text: '🔒 班表只在私訊顯示：請打開與「醫院群組助手」的一對一聊天，輸入「我的班」。' };
+      return {
+        type: 'template', altText: '🔒 點按鈕在私訊查看你的班表',
+        template: { type: 'buttons', text: '🔒 班表只在私訊顯示。點下方按鈕會打開與機器人的私訊並填好「我的班」，按送出即可。', actions: [{ type: 'uri', label: '私訊查看我的班', uri }] }
+      };
+    }
     let message;
     try {
       const from = todayInTaipei();
@@ -242,14 +254,7 @@ export async function medbaseCommand(text, source, on = () => true) {
     } catch (error) {
       return { type: 'text', text: `❌ 查詢班表失敗：${error.message}` };
     }
-    if (source.type === 'user') return message;
-
-    // Asked in a group: a person's shifts are their own business, so they go
-    // to the 1:1 chat (one billed push) and the group only sees a short note.
-    // Imported lazily: line.js imports this module.
-    const { pushMessage } = await import('./line.js');
-    await pushMessage(userId, message, '我的班私訊');
-    return { type: 'text', text: '🔒 你的班表已私訊給你。\n若沒有收到，請先將「醫院群組助手」加為好友。' };
+    return message;
   }
 
   // The duty table is hospital-wide, so it needs neither a linked account nor a group setting.

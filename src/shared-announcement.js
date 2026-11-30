@@ -4,6 +4,7 @@ import { extractFile, extractLink, readLimited, MAX_FILE_BYTES, SUPPORTED_FILES 
 import { organizeSharedAnnouncement } from './local-ai.js';
 import { featureEnabled, disabledFeatureMessage } from './features.js';
 import { todayInTaipei } from './util/date.js';
+import { db } from './db.js';
 
 const inboxes = new Map();
 const running = new Map();
@@ -74,8 +75,23 @@ export async function materializeShared(items, { file = lineFile, link = extract
   return parts.join('\n\n');
 }
 
-export function sharedPreview(row) {
-  if (row.status === 'processing') return [{ type: 'text', text: '正在下載及整理資料，完成後會在本群組顯示草稿。' }];
+/** The group's name as the bot last saw it, for previews read outside the group. */
+export function groupLabel(sourceId) {
+  try { return db.line_groups.getAll().find(g => g.line_group_id === sourceId)?.group_name || ''; }
+  catch { return ''; }
+}
+
+/** With a group name, the preview says which group it belongs to (needed when it arrives privately). */
+const VIEW_DRAFT_QUICK_REPLY = { items: [{ type: 'action', action: { type: 'message', label: '📋 查看公告草稿', text: '查看公告草稿' } }] };
+
+export function sharedPreview(row, groupName = '') {
+  const messages = previewMessages(row);
+  if (groupName) messages[0] = { ...messages[0], text: `📍 群組：${groupName}\n${messages[0].text}` };
+  return messages;
+}
+
+function previewMessages(row) {
+  if (row.status === 'processing') return [{ type: 'text', text: '還在下載及整理資料，請稍候再點「查看公告草稿」。', quickReply: VIEW_DRAFT_QUICK_REPLY }];
   if (row.status === 'failed') return [{ type: 'text', text: `尚未建立公告或提醒：${row.error}\n修正資料後重新輸入「整理公告」。可先輸入「取消整理公告」清空收集內容。` }];
   if (row.status !== 'ready' || row.expires_at <= new Date().toISOString()) return [{ type: 'text', text: '這份草稿已處理或到期，未重複新增。' }];
   const draft = validateDraft(JSON.parse(row.draft));
@@ -102,7 +118,7 @@ export function sharedPreview(row) {
   return messages;
 }
 
-export async function handleSharedCommand(text, source, user, { reply, push, organize = organizeSharedAnnouncement, materialize = materializeShared }) {
+export async function handleSharedCommand(text, source, user, { reply, organize = organizeSharedAnnouncement, materialize = materializeShared }) {
   if (!SHARED_COMMANDS.includes(text)) return false;
   if (!featureEnabled(source, 'notes')) { await reply(disabledFeatureMessage('notes')); return true; }
   if (!user) { await reply({ type: 'text', text: '無法識別傳送者，請重新傳送。' }); return true; }
@@ -130,7 +146,7 @@ export async function handleSharedCommand(text, source, user, { reply, push, org
   if (!started) { await reply(sharedPreview(row)); return true; }
   // Reserve before awaiting reply so concurrent webhook deliveries cannot start another batch.
   running.set(key, true);
-  await reply({ type: 'text', text: `已收集您最近 15 分鐘的 ${items.length} 則資料，開始讀取及 AI 整理；完成後會顯示草稿供確認。輸入「取消整理公告」可取消。` });
+  await reply({ type: 'text', text: `已收集您最近 15 分鐘的 ${items.length} 則資料，開始讀取及 AI 整理，約需 1～3 分鐘。完成後請點下方「📋 查看公告草稿」（或輸入「查看公告草稿」）核對並確認；也可以到注意事項頁面確認。輸入「取消整理公告」可取消。`, quickReply: VIEW_DRAFT_QUICK_REPLY });
   const work = Promise.resolve().then(async () => {
     const content = await materialize(items);
     if (sharedStore.get(row.id, source, user)?.status !== 'processing') return;
@@ -142,20 +158,21 @@ export async function handleSharedCommand(text, source, user, { reply, push, org
     if (!sharedStore.ready(row.id, draft)) return;
     const box = inboxes.get(key);
     if (box) box.items = box.items.filter(i => !items.some(old => old.id === i.id));
-    await push(source, sharedPreview(sharedStore.get(row.id, source, user)));
-  }).catch(async error => {
+    // No push: the draft waits for 查看公告草稿 (a free reply) or the notes page.
+  }).catch(error => {
     sharedStore.fail(row.id, error.message);
-    const current = sharedStore.get(row.id, source, user);
-    if (current?.status === 'failed') await push(source, sharedPreview(current));
   }).finally(() => running.delete(key));
   running.set(key, work);
   return true;
 }
 
-export async function handleSharedPostback(data, source, user, reply) {
+export async function handleSharedPostback(data, chat, user, reply) {
   if (!data.startsWith('sharednotice:')) return false;
   const [, id, mode] = data.split(':');
+  // Previews arrive privately, so a button pressed there acts on the draft's own group.
+  const source = chat === user ? sharedStore.ownedBy(id, user || '')?.source_id : chat;
   try {
+    if (!source) throw new Error('只有原傳送者能確認這份草稿');
     if (!featureEnabled(source, 'notes')) { await reply(disabledFeatureMessage('notes')); return true; }
     const row = sharedStore.get(id, source, user || '');
     if (!row) throw new Error('只有原傳送者能在原群組確認這份草稿');
@@ -168,7 +185,10 @@ export async function handleSharedPostback(data, source, user, reply) {
     if (mode === 'all' && !featureEnabled(source, 'course_reminder')) throw new Error('本群組課程提醒已關閉，請改選「僅公告與行程」');
     const result = sharedStore.confirm(id, source, user, mode);
     await reply({ type: 'text', text: result.duplicate ? '這份公告已確認，未重複建立。'
-      : `✅ 已建立公告、${result.events} 筆行程及 ${result.reminders} 筆提醒。\n公告：https://liff.line.me/${process.env.LIFF_NOTES_ID}?groupId=${source}\n行事曆：https://liff.line.me/${process.env.LIFF_CALENDAR_ID || 'placeholder_calendar_liff_id'}?groupId=${encodeURIComponent(source)}\n輸入「行事曆」可查看或刪除行程，刪除行程也會取消其提醒。` });
+      : `✅ 已建立公告、${result.events} 筆行程及 ${result.reminders} 筆提醒。
+公告：https://liff.line.me/${process.env.LIFF_NOTES_ID}?groupId=${source}
+行事曆：https://liff.line.me/${process.env.LIFF_CALENDAR_ID || 'placeholder_calendar_liff_id'}?groupId=${encodeURIComponent(source)}
+輸入「行事曆」可查看或刪除行程，刪除行程也會取消其提醒。` });
   } catch (error) { await reply({ type: 'text', text: `尚未新增：${error.message}` }); }
   return true;
 }
@@ -192,10 +212,9 @@ export async function runCourseReminders(send = sendReminder, now = Date.now()) 
   } finally { sending = false; }
 }
 
+// Goes through pushMessage so these group pushes show up in the admin push log.
 async function sendReminder(reminder) {
-  const response = await fetch('https://api.line.me/v2/bot/message/push', {
-    method: 'POST', headers: { Authorization: `Bearer ${process.env.LINE_CHANNEL_ACCESS_TOKEN}`, 'Content-Type': 'application/json', 'X-Line-Retry-Key': reminder.id },
-    body: JSON.stringify({ to: reminder.source_id, messages: [{ type: 'text', text: reminder.text }] }), signal: AbortSignal.timeout(15000)
-  });
-  if (!response.ok && !(response.status === 409 && response.headers.get('x-line-accepted-request-id'))) throw new Error(`LINE HTTP ${response.status}`);
+  const { pushMessage } = await import('./line.js');
+  const ok = await pushMessage(reminder.source_id, { type: 'text', text: reminder.text }, '整理公告提醒', { retryKey: reminder.id });
+  if (!ok) throw new Error('LINE 推播失敗');
 }

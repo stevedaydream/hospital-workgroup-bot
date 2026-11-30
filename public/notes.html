@@ -235,6 +235,12 @@
       </button>
     </div>
 
+    <details id="shared-drafts" class="review-panel" hidden>
+      <summary id="shared-summary">我的整理公告草稿</summary>
+      <p>在群組輸入「整理公告」產生、還沒確認的草稿，只有您看得到。核對後選擇要建立的內容；草稿保留 7 天。</p>
+      <div id="shared-list" aria-live="polite"></div>
+    </details>
+
     <details id="note-reviews" class="review-panel">
       <summary id="review-summary">待確認公告</summary>
       <p>@All 與疑似重複公告保留 7 天。可先 AI 整理、修改草稿，再確認發布；原文會保留供核對。</p>
@@ -643,10 +649,54 @@
     window.addEventListener('api:updated', e => {
       if (e.detail.path === '/api/notes') fetchNotesList();
       else if (e.detail.path === '/api/note-reviews') fetchNoteReviews();
+      else if (e.detail.path === '/api/shared-drafts') fetchSharedDrafts();
     });
 
+    async function fetchSharedDrafts() {
+      const panel = document.getElementById('shared-drafts');
+      try {
+        const response = await fetch('/api/shared-drafts');
+        if (!response.ok) throw new Error();
+        const drafts = await response.json();
+        panel.hidden = !drafts.length;
+        if (!drafts.length) return;
+        panel.open = true;
+        document.getElementById('shared-summary').textContent = `我的整理公告草稿（${drafts.length}）`;
+        document.getElementById('shared-list').innerHTML = drafts.map(d => `
+          <article class="review-item">
+            <h3>📍 ${escapeHtml(d.group_name || '未知群組')}</h3>
+            <p class="review-countdown" data-expires="${escapeHtml(d.expires_at)}" role="timer"></p>
+            <details open><summary>草稿內容</summary><p class="review-content">${linkify(d.preview)}</p></details>
+            <div class="review-actions">
+              <button class="btn-primary" onclick="resolveShared('${d.id}', 'all', this)">確認含提醒</button>
+              <button class="btn-secondary" onclick="resolveShared('${d.id}', 'calendar', this)">僅公告與行程</button>
+              <button class="btn-secondary" onclick="resolveShared('${d.id}', 'note', this)">僅建立公告</button>
+              <button class="btn-secondary" onclick="resolveShared('${d.id}', 'cancel', this)">取消草稿</button>
+            </div>
+          </article>`).join('');
+        updateReviewCountdowns();
+      } catch { panel.hidden = true; }
+    }
+
+    async function resolveShared(id, mode, button) {
+      if (mode === 'cancel' && !confirm('取消這份草稿？取消後需重新整理公告。')) return;
+      const buttons = button.closest('.review-actions').querySelectorAll('button');
+      buttons.forEach(item => item.disabled = true);
+      try {
+        const response = await fetch(`/api/shared-drafts/${encodeURIComponent(id)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || '處理失敗，草稿仍保留，請稍後重試。');
+        showToast(mode === 'cancel' ? '已取消草稿' : (result.text || '已建立').split('\n')[0]);
+        await fetchNotesList();
+      } catch (error) {
+        showToast(error.message, true);
+      } finally { buttons.forEach(item => item.disabled = false); }
+    }
+
     async function fetchNotesList() {
-      await fetchNoteReviews();
+      await Promise.all([fetchNoteReviews(), fetchSharedDrafts()]);
       try {
         const response = await fetch('/api/notes');
         if (response.ok) {

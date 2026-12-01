@@ -1,4 +1,6 @@
 import dotenv from 'dotenv';
+import http from 'node:http';
+import https from 'node:https';
 import { SINGLE_IMAGE_PROMPT, MULTI_IMAGE_PROMPT, ROSTER_PROMPT, normalizeSingleResult, normalizeMultiResult, normalizeRosterResult } from './prompts.js';
 
 dotenv.config();
@@ -46,8 +48,40 @@ if (localAiEnabled) {
 const MODEL_LABELS = { local: 'Strata', 'qwen3.6-official': 'Qwen3.6 官方版', 'qwen3.6': 'Qwen3.6 Uncensored' };
 export const modelLabel = model => MODEL_LABELS[model] || model;
 
-// fetch() rejects with a TypeError only when no HTTP response came back at all.
-const isUnreachable = error => error.name === 'TypeError';
+// Nothing listening at the address. A timeout or a dropped connection is not
+// this: the service is up but slow (e.g. Port Monitor queueing for VRAM).
+const UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
+export const isUnreachable = error => UNREACHABLE_CODES.has(error.code ?? error.cause?.code);
+
+// POST with node:http instead of fetch(): fetch (undici) gives up after 300 s
+// without response headers, before Port Monitor finishes queueing or a cold
+// start, and reports it as "fetch failed" as if nothing were listening.
+export function postJson(url, headers, body, { timeoutMs, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const signals = [AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])];
+    const request = (target.protocol === 'https:' ? https : http).request(target, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(body) },
+      signal: AbortSignal.any(signals)
+    }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      response.on('error', reject);
+    });
+    request.on('error', error => {
+      if (signals[0].aborted) {
+        const timeout = new Error(`等候逾時（${Math.round(timeoutMs / 1000)} 秒）`);
+        timeout.code = 'ETIMEDOUT';
+        reject(timeout);
+      } else {
+        reject(error);
+      }
+    });
+    request.end(body);
+  });
+}
 
 async function chatJson(route, model, imageBuffers, prompt, generation = {}, signal) {
   const content = imageBuffers.map(buffer => ({
@@ -59,23 +93,18 @@ async function chatJson(route, model, imageBuffers, prompt, generation = {}, sig
   const headers = { 'Content-Type': 'application/json' };
   if (route.apiKey) headers.Authorization = `Bearer ${route.apiKey}`;
 
-  const res = await fetch(`${route.baseUrl}/v1/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      ...generation,
-      model,
-      messages: [{ role: 'user', content }],
-      response_format: { type: 'json_object' },
-      temperature: 0
-    }),
-    signal: AbortSignal.any([AbortSignal.timeout(route.timeoutMs), ...(signal ? [signal] : [])])
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const res = await postJson(`${route.baseUrl}/v1/chat/completions`, headers, JSON.stringify({
+    ...generation,
+    model,
+    messages: [{ role: 'user', content }],
+    response_format: { type: 'json_object' },
+    temperature: 0
+  }), { timeoutMs: route.timeoutMs, signal });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`HTTP ${res.status}: ${res.text.slice(0, 200)}`);
   }
 
-  const data = await res.json();
+  const data = JSON.parse(res.text);
   const text = data.choices?.[0]?.message?.content;
   if (!text) throw new Error('回傳內容為空');
   console.log(`AI Engine [${route.name} ${model} RAW RESPONSE]:`, text);

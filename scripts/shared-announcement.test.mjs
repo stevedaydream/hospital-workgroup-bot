@@ -69,7 +69,7 @@ test('links block private networks and credentials, read public documents, fail 
   assert.equal(await extractLink('https://example.com/a', async () => ({ buffer: Buffer.from('上課通知'), type: 'text/plain', url: 'https://example.com/a' })), '上課通知');
   await assert.rejects(materializeShared([{ type: 'text', text: '請看 https://example.com/a' }], { link: async () => { throw new Error('需要登入'); } }), /需要登入/);
   const value = await materializeShared([{ type: 'text', text: '說明 https://example.com/a' }, { type: 'file', name: '課表.pdf' }], { file: async () => '課表', link: async () => '網頁內容' });
-  assert.match(value, /課表.pdf/); assert.match(value, /網頁內容/);
+  assert.match(value.content, /課表.pdf/); assert.match(value.content, /網頁內容/); assert.deepEqual(value.transcripts, []);
 });
 
 test('draft validation and reminder times never invent missing times or accept invalid dates', () => {
@@ -252,4 +252,74 @@ test('mixed course and deadline reminders stay separate; past week-ahead times a
   const skipped = sharedStore.confirm(past.id, 'Cdeadline-past', 'U', 'all');
   assert.equal(skipped.events, 1);
   assert.equal(skipped.reminders, 0);
+});
+
+test('a recording is transcribed, organized as a transcript, kept beside the draft and attached to the note', async () => {
+  const { sharedItem, transcriptMessages } = await import('../src/shared-announcement.js');
+  assert.equal(sharedItem({ id: 'v', type: 'audio', duration: 60000 }).type, 'audio');
+  assert.equal(sharedItem({ id: 'f', type: 'file', fileName: '晨會.M4A', fileSize: 10 }).type, 'audio');
+  assert.equal(sharedItem({ id: 'p', type: 'file', fileName: '課表.pdf' }).type, 'file');
+  assert.equal(sharedItem({ id: 'i', type: 'image' }), null);
+
+  const value = await materializeShared([{ type: 'audio', name: '語音訊息' }, text('t', '補充')], { audio: async () => '[0:00] 下週一交班改到八點' });
+  assert.match(value.content, /【錄音逐字稿：語音訊息】\n\[0:00\] 下週一交班改到八點/);
+  assert.deepEqual(value.transcripts, [{ name: '語音訊息', text: '[0:00] 下週一交班改到八點' }]);
+
+  const replies = [];
+  const organizeCalls = [];
+  const services = {
+    reply: async m => replies.push(m),
+    organize: async (content, today, options) => { organizeCalls.push(options); return { ...draft(), events: [] }; },
+    materialize: async () => ({ content: '逐字稿', transcripts: [{ name: '語音訊息', text: '[0:00] 下週一交班改到八點' }] })
+  };
+  collectShared('Caudio', 'Uaudio', { id: 'voice-1', type: 'audio', duration: 5000 });
+  await handleSharedCommand('整理公告', 'Caudio', 'Uaudio', services);
+  assert.match(replies[0].text, /1 段錄音要先轉逐字稿/);
+  await waitFor(() => sharedStore.latest('Caudio', 'Uaudio')?.status === 'ready');
+  assert.deepEqual(organizeCalls, [{ transcript: true }]);
+  const row = sharedStore.latest('Caudio', 'Uaudio');
+  assert.equal(row.transcript, '[0:00] 下週一交班改到八點');
+  assert.match(sharedPreview(row)[0].text, /含錄音逐字稿 \d+ 字/);
+  await handleSharedCommand('查看逐字稿', 'Caudio', 'Uaudio', services);
+  assert.match(replies.at(-1)[0].text, /下週一交班改到八點/);
+  const long = transcriptMessages({ transcript: 'x'.repeat(30000) });
+  assert.equal(long.length, 5);
+  assert.match(long[4].text, /其餘部分/);
+  await handleSharedPostback(`sharednotice:${row.id}:note`, 'Caudio', 'Uaudio', services.reply);
+  const note = sqlite.prepare('SELECT content FROM general_notes ORDER BY id DESC LIMIT 1').get();
+  assert.match(note.content, /錄音逐字稿[\s\S]*下週一交班改到八點/);
+});
+
+test('replying 整理公告 to a message organizes just that message', async () => {
+  const replies = [];
+  const seen = [];
+  const services = { reply: async m => replies.push(m), organize: async () => draft(), materialize: async items => { seen.push(items); return '內容'; } };
+  collectShared('Cquote', 'Uquote', text('unrelated', '不該被整理'));
+  await handleSharedCommand('整理公告', 'Cquote', 'Uquote', { ...services, quoted: null });
+  assert.match(replies.at(-1).text, /找不到那則訊息/);
+  await handleSharedCommand('整理公告', 'Cquote', 'Uquote', { ...services, quoted: { message_id: 'img', type: 'image', text: '' } });
+  assert.match(replies.at(-1).text, /新增公告/);
+  await handleSharedCommand('整理公告', 'Cquote', 'Uquote', { ...services, quoted: { message_id: 'rec', type: 'audio', text: '', file_name: null, file_size: null } });
+  assert.match(replies.at(-1).text, /您回覆的那則訊息.*錄音/);
+  await waitFor(() => sharedStore.latest('Cquote', 'Uquote')?.status === 'ready');
+  assert.deepEqual(seen[0].map(i => [i.id, i.type]), [['rec', 'audio']]);
+});
+
+test('the bot keeps group files and recordings 7 days and hands the quoted one to 整理公告', () => {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    const { db } = await import('./src/db.js');
+    const { handleWebhookEvent } = await import('./src/line.js');
+    const replies = [];
+    globalThis.fetch = async (url, options) => { replies.push(JSON.parse(options.body).messages); return new Response('{}', { status: 200 }); };
+    const group = { type: 'group', groupId: 'Cq', userId: 'Uq' };
+    await handleWebhookEvent({ type: 'message', replyToken: 'a', source: group, message: { type: 'audio', id: 'rec1', duration: 4000 } });
+    assert.equal(replies.length, 0, 'voice messages are kept quietly');
+    assert.equal(db.line_text_messages.get('rec1', 'Cq').type, 'audio');
+    await handleWebhookEvent({ type: 'message', replyToken: 'b', source: group, message: { type: 'file', id: 'f1', fileName: '會議.m4a', fileSize: 1234 } });
+    assert.equal(db.line_text_messages.get('f1', 'Cq').file_name, '會議.m4a');
+    await handleWebhookEvent({ type: 'message', replyToken: 'c', source: group, message: { type: 'text', id: 'q1', text: '整理公告', quotedMessageId: 'missing' } });
+    assert.match(replies.at(-1)[0].text, /找不到那則訊息/);
+  `], { cwd: new URL('..', import.meta.url), env: { ...process.env, SQLITE_PATH: ':memory:', MEDBASE_API_KEY: '' }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
 });

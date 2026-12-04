@@ -80,7 +80,7 @@ test('replying 登記出國 to a cached message shows a card, and only the asker
     assert.match(replies.at(-1).text, /已經登記過/);
     await tap('Uasker', cancel);
     assert.equal(db.travels.list({ includePast: true }).length, 1);
-    db.group_features.save('Cabroad', { travel: false }, 'test');
+    db.group_features.save('Cabroad', { travel: false, notes: false }, 'test');
     await handleWebhookEvent({ type: 'message', replyToken: 't3', source: { ...group, userId: 'Uauthor' }, message: { type: 'text', id: 'm2', text: '1/9-1/10' } });
     assert.equal(db.line_text_messages.get('m2', 'Cabroad'), null);
   `], { cwd: new URL('..', import.meta.url), env: { ...process.env, SQLITE_PATH: ':memory:', MEDBASE_API_KEY: '' }, encoding: 'utf8' });

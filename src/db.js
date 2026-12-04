@@ -201,7 +201,8 @@ sqlite.exec(`
     expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
   );
 
-  /* Group texts kept 7 days so 「登記出國」 can read the message it replies to (LINE gives bots only the ID). */
+  /* Group messages kept 7 days so a LINE reply (「登記出國」「整理公告」) can read the message it quotes; LINE gives bots only the ID.
+     Files and recordings keep only their name and size: their content is downloaded from LINE when needed. */
   CREATE TABLE IF NOT EXISTS line_text_messages (
     message_id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL, user_id TEXT,
     text TEXT NOT NULL, mention_json TEXT, created_at INTEGER NOT NULL
@@ -213,6 +214,12 @@ sqlite.exec(`
     trip_json TEXT NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
   );
 `);
+
+for (const [column, type] of [['type', "TEXT NOT NULL DEFAULT 'text'"], ['file_name', 'TEXT'], ['file_size', 'INTEGER']]) {
+  if (!sqlite.prepare('PRAGMA table_info(line_text_messages)').all().some(c => c.name === column)) {
+    sqlite.exec(`ALTER TABLE line_text_messages ADD COLUMN ${column} ${type}`);
+  }
+}
 
 // travel_registrations.kind: 出國 (abroad) or 長假 (long leave). Rows from
 // before the column existed were all trips abroad.
@@ -341,10 +348,10 @@ export const db = {
     }
   },
   line_text_messages: {
-    save({ id, groupId, userId, text, mention }, now = Date.now()) {
+    save({ id, groupId, userId, type = 'text', text = '', fileName = null, fileSize = null, mention }, now = Date.now()) {
       sqlite.prepare('DELETE FROM line_text_messages WHERE created_at < ?').run(now - 7 * 86400000);
-      sqlite.prepare(`INSERT OR IGNORE INTO line_text_messages (message_id, source_group_id, user_id, text, mention_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)`).run(id, groupId, userId || null, text, mention ? JSON.stringify(mention) : null, now);
+      sqlite.prepare(`INSERT OR IGNORE INTO line_text_messages (message_id, source_group_id, user_id, type, text, file_name, file_size, mention_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, groupId, userId || null, type, text, fileName, fileSize, mention ? JSON.stringify(mention) : null, now);
     },
     get(id, groupId) {
       const row = sqlite.prepare('SELECT * FROM line_text_messages WHERE message_id = ? AND source_group_id = ? AND created_at >= ?')

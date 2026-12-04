@@ -17,6 +17,10 @@ sqlite.exec(`
   );
   CREATE INDEX IF NOT EXISTS course_reminders_due ON course_reminders(due_at, sent_at);
 `);
+// Recording transcripts kept beside the draft (整理公告 with audio); appended to the note on confirm.
+if (!sqlite.prepare('PRAGMA table_info(shared_announcement_drafts)').all().some(c => c.name === 'transcript')) {
+  sqlite.exec('ALTER TABLE shared_announcement_drafts ADD COLUMN transcript TEXT');
+}
 // Interrupted jobs are retryable after a process restart, without losing their identity.
 sqlite.prepare("UPDATE shared_announcement_drafts SET status = 'failed', error = '服務重啟，請重新傳送資料後輸入整理公告' WHERE status = 'processing'").run();
 
@@ -95,12 +99,12 @@ export const sharedStore = {
     return sqlite.prepare("SELECT * FROM shared_announcement_drafts WHERE source_id = ? AND user_id = ? AND expires_at > ? AND status IN ('processing','ready','failed') ORDER BY created_at DESC LIMIT 1")
       .get(sourceId, userId, new Date().toISOString());
   },
-  ready(id, draft) {
-    return sqlite.prepare("UPDATE shared_announcement_drafts SET draft = ?, status = 'ready', error = NULL WHERE id = ? AND status = 'processing'")
-      .run(JSON.stringify(validateDraft(draft)), id).changes > 0;
+  ready(id, draft, transcript = null) {
+    return sqlite.prepare("UPDATE shared_announcement_drafts SET draft = ?, transcript = ?, status = 'ready', error = NULL WHERE id = ? AND status = 'processing'")
+      .run(JSON.stringify(validateDraft(draft)), transcript, id).changes > 0;
   },
   fail(id, error) { sqlite.prepare("UPDATE shared_announcement_drafts SET status = 'failed', error = ? WHERE id = ? AND status = 'processing'").run(String(error).slice(0, 500), id); },
-  cancel(id, sourceId, userId) { return sqlite.prepare("UPDATE shared_announcement_drafts SET status = 'cancelled', draft = NULL WHERE id = ? AND source_id = ? AND user_id = ? AND status IN ('processing','ready','failed')").run(id, sourceId, userId).changes; },
+  cancel(id, sourceId, userId) { return sqlite.prepare("UPDATE shared_announcement_drafts SET status = 'cancelled', draft = NULL, transcript = NULL WHERE id = ? AND source_id = ? AND user_id = ? AND status IN ('processing','ready','failed')").run(id, sourceId, userId).changes; },
   confirm(id, sourceId, userId, mode, now = Date.now()) {
     if (!['all', 'calendar', 'note'].includes(mode)) throw new Error('無效操作');
     return sqlite.transaction(() => {
@@ -111,7 +115,8 @@ export const sharedStore = {
       const draft = validateDraft(JSON.parse(row.draft));
       const timestamp = new Date(now).toISOString();
       const noteId = Number(sqlite.prepare('INSERT INTO general_notes (title, content, updated_at, updated_by) VALUES (?, ?, ?, ?)')
-        .run(draft.title, draft.content, timestamp, 'LINE 轉傳公告確認').lastInsertRowid);
+        .run(draft.title, row.transcript ? `${draft.content}\n\n────────\n📄 錄音逐字稿（語音辨識結果，可能有錯字）\n${row.transcript}` : draft.content,
+          timestamp, 'LINE 轉傳公告確認').lastInsertRowid);
       let events = 0, reminders = 0;
       if (mode !== 'note') for (const event of [...draft.events, ...draft.deadlines.map(e => ({ ...e, deadline: true }))]) {
         const eventId = Number(sqlite.prepare(`INSERT INTO group_events (title,date,time,location,description,source_group_id,created_at,created_by) VALUES (?,?,?,?,?,?,?,?)`)

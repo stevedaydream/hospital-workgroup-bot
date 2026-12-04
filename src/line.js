@@ -1045,9 +1045,18 @@ export async function handleWebhookEvent(event) {
     await handleSharedPostback(event.postback.data, sourceIdForGate, event.source?.userId, messages => replyMessage(event.replyToken, messages));
     return;
   }
+  // Kept 7 days so a LINE reply (「登記出國」「整理公告」) can read the message it quotes.
+  const cached = event.message;
+  if (event.type === 'message' && event.source?.type === 'group' && cached?.id && ['text', 'file', 'audio', 'image'].includes(cached.type) &&
+      (featureEnabled(sourceIdForGate, 'travel') || featureEnabled(sourceIdForGate, 'notes'))) {
+    db.line_text_messages.save({ id: cached.id, groupId: sourceIdForGate, userId: event.source.userId, type: cached.type,
+      text: cached.text || '', fileName: cached.fileName || null, fileSize: cached.fileSize || null, mention: cached.mention });
+  }
   if (event.type === 'message' && event.message?.type === 'text' && SHARED_COMMANDS.includes(event.message.text.trim())) {
+    const quotedId = event.message.text.trim() === '整理公告' && event.source?.type === 'group' ? event.message.quotedMessageId : null;
     await handleSharedCommand(event.message.text.trim(), sourceIdForGate, event.source?.userId, {
-      reply: messages => replyMessage(event.replyToken, messages)
+      reply: messages => replyMessage(event.replyToken, messages),
+      ...(quotedId ? { quoted: db.line_text_messages.get(quotedId, sourceIdForGate) } : {})
     });
     return;
   }
@@ -1055,7 +1064,12 @@ export async function handleWebhookEvent(event) {
     // LINE does not identify forwarded text; keep a short sender-scoped buffer, with no AI or downloads here.
     if (event.message?.type === 'file') {
       collectShared(sourceIdForGate, event.source?.userId, event.message);
-      await replyMessage(event.replyToken, { type: 'text', text: '已暫存檔案資訊。傳完文字、檔案或連結後，15 分鐘內輸入「整理公告」。確認前不下載檔案；支援 PDF、DOCX、XLSX、TXT／CSV，每檔 10 MB。' });
+      await replyMessage(event.replyToken, { type: 'text', text: '已暫存檔案資訊。傳完文字、檔案或連結後，15 分鐘內輸入「整理公告」。確認前不下載檔案；支援 PDF、DOCX、XLSX、TXT／CSV（每檔 10 MB），以及 m4a、mp3 等錄音（50 MB 內，會先轉逐字稿）。' });
+      return;
+    }
+    // Voice messages are ordinary chat too, so they are kept without a reply; 整理公告 mentions them.
+    if (event.message?.type === 'audio') {
+      collectShared(sourceIdForGate, event.source?.userId, event.message);
       return;
     }
     if (event.message?.type === 'text' && !commandFeature(event.message.text.trim()) && !allAnnouncement(event.message)) {
@@ -1150,10 +1164,6 @@ export async function handleWebhookEvent(event) {
       const text = message.text.trim();
       const sourceId = event.source.groupId || event.source.roomId || event.source.userId;
 
-      // Kept 7 days so 「登記出國」 can read the message someone replies to.
-      if (event.source.type === 'group' && message.id && featureEnabled(sourceId, 'travel')) {
-        db.line_text_messages.save({ id: message.id, groupId: sourceId, userId: event.source.userId, text: message.text, mention: message.mention });
-      }
       if (text === ABROAD_COMMAND) {
         await replyMessage(event.replyToken, await abroadCommandReply(
           { message, source: event.source, today: todayInTaipei(new Date(event.timestamp || Date.now())) },

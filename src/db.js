@@ -200,6 +200,18 @@ sqlite.exec(`
     trip_json TEXT NOT NULL, choices_json TEXT NOT NULL, created_by TEXT NOT NULL,
     expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
   );
+
+  /* Group texts kept 7 days so 「登記出國」 can read the message it replies to (LINE gives bots only the ID). */
+  CREATE TABLE IF NOT EXISTS line_text_messages (
+    message_id TEXT PRIMARY KEY, source_group_id TEXT NOT NULL, user_id TEXT,
+    text TEXT NOT NULL, mention_json TEXT, created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_line_text_messages_created ON line_text_messages (created_at);
+  CREATE TABLE IF NOT EXISTS pending_abroad (
+    token TEXT PRIMARY KEY, line_message_id TEXT NOT NULL,
+    source_group_id TEXT NOT NULL, requested_by TEXT NOT NULL, author_user_id TEXT NOT NULL,
+    trip_json TEXT NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+  );
 `);
 
 // travel_registrations.kind: 出國 (abroad) or 長假 (long leave). Rows from
@@ -326,6 +338,32 @@ export const db = {
         if (scoped) return scoped.canonical_name;
       }
       return sqlite.prepare('SELECT canonical_name FROM person_aliases WHERE alias = ?').get(name.trim())?.canonical_name || name;
+    }
+  },
+  line_text_messages: {
+    save({ id, groupId, userId, text, mention }, now = Date.now()) {
+      sqlite.prepare('DELETE FROM line_text_messages WHERE created_at < ?').run(now - 7 * 86400000);
+      sqlite.prepare(`INSERT OR IGNORE INTO line_text_messages (message_id, source_group_id, user_id, text, mention_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(id, groupId, userId || null, text, mention ? JSON.stringify(mention) : null, now);
+    },
+    get(id, groupId) {
+      const row = sqlite.prepare('SELECT * FROM line_text_messages WHERE message_id = ? AND source_group_id = ? AND created_at >= ?')
+        .get(id, groupId, Date.now() - 7 * 86400000);
+      return row ? { ...row, mention: row.mention_json ? JSON.parse(row.mention_json) : null } : null;
+    }
+  },
+  pending_abroad: {
+    create(token, trip, { messageId, sourceId, requestedBy, authorId, expiresAt }) {
+      sqlite.prepare(`INSERT INTO pending_abroad (token, line_message_id, source_group_id, requested_by, author_user_id, trip_json, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(token, messageId, sourceId, requestedBy, authorId, JSON.stringify(trip), expiresAt);
+      return this.get(token);
+    },
+    get(token) {
+      const row = sqlite.prepare('SELECT * FROM pending_abroad WHERE token = ?').get(token);
+      return row ? { ...row, trip: JSON.parse(row.trip_json) } : null;
+    },
+    finish(token, status) {
+      sqlite.prepare("UPDATE pending_abroad SET status = ? WHERE token = ? AND status = 'pending'").run(status, token);
     }
   },
   pending_leave_aliases: {
@@ -710,6 +748,25 @@ export const db = {
         sqlite.prepare(`INSERT INTO leave_message_imports (line_message_id, source_group_id, source_user_id, registration_id, created_at)
           VALUES (?, ?, ?, ?, ?)`).run(messageId, sourceId, userId, registration?.id ?? null, nowIso());
         return { status, registration };
+      })();
+    },
+    /** Confirms a pending 「登記出國」: once per message, never over an overlapping trip abroad. */
+    importAbroad(pending, by) {
+      return sqlite.transaction(() => {
+        const { trip } = pending;
+        const done = status => sqlite.prepare("UPDATE pending_abroad SET status = ? WHERE token = ?").run(status, pending.token);
+        if (sqlite.prepare('SELECT 1 FROM leave_message_imports WHERE line_message_id = ?').get(pending.line_message_id)) {
+          done('duplicate');
+          return { status: 'duplicate' };
+        }
+        const same = name => name.replace(/醫師$/, '').replace(/\s+/g, '');
+        const overlap = sqlite.prepare("SELECT * FROM travel_registrations WHERE kind = '出國' AND depart_date <= ? AND return_date >= ?")
+          .all(trip.return_date, trip.depart_date).find(t => same(t.traveler) === same(trip.traveler));
+        const registration = overlap || this.create(trip, by);
+        sqlite.prepare(`INSERT INTO leave_message_imports (line_message_id, source_group_id, source_user_id, registration_id, created_at)
+          VALUES (?, ?, ?, ?, ?)`).run(pending.line_message_id, pending.source_group_id, pending.author_user_id, registration.id, nowIso());
+        done('confirmed');
+        return { status: overlap ? 'overlap' : 'created', registration };
       })();
     },
     /** Trips not yet over (return_date >= today); `includePast` returns everything. */

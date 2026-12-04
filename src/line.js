@@ -9,6 +9,7 @@ import { createJob, updateJob, trackModelStage, getJob, latestJobFor, STAGES } f
 import { medbaseCommand, medbaseEnabled, MEDBASE_APP_URL, selfPayCommand, getNpNames } from './medbase.js';
 import { selfPayPage } from './self-pay.js';
 import { parseLeaveMessage } from './leave-message.js';
+import { ABROAD_COMMAND, ABROAD_POSTBACK, abroadCommandReply, abroadPostback } from './abroad-message.js';
 import { allAnnouncement } from './all-announcement.js';
 import { collectShared, handleSharedCommand, handleSharedPostback, SHARED_COMMANDS } from './shared-announcement.js';
 import { prepareLeaveAlias, leaveAliasPostback, leaveRegistrationReply } from './leave-alias.js';
@@ -162,6 +163,12 @@ async function lineGet(path) {
   }
 }
 
+/** Looks up a member's name: the bot's own user list first, then LINE's group member profile. */
+function memberName(source) {
+  return async userId => (await db.users.getByLineUserId(userId))?.display_name ||
+    (source?.groupId ? (await lineGet(`/v2/bot/group/${source.groupId}/member/${userId}`))?.displayName : null) || null;
+}
+
 /** A group's display name from LINE; '' for rooms or when LINE does not answer. */
 async function getGroupName(groupId) {
   if (!groupId.startsWith('C')) return '';
@@ -252,7 +259,7 @@ function quickMenuText(text, sourceId) {
 const COMMAND_FEATURES = [
   [/^(選單|menu|助手|說明)$|選單$/, 'menu'],
   [/^(\/notes|編輯筆記)$/, 'notes'],
-  [/^(出國|出國登記|誰出國|長假|誰請長假|休假|休假登記|誰休假)$/, 'travel'],
+  [/^(出國|出國登記|登記出國|誰出國|長假|誰請長假|休假|休假登記|誰休假)$/, 'travel'],
   [/^(行事曆|行程|活動|(今日|今天|明日|明天)(行程|活動))$/, 'calendar'],
   [/^(取消轉發|取消發送)$/, 'dispatch'],
   [CASE_PULL_COMMAND, 'dispatch'],
@@ -1058,7 +1065,7 @@ export async function handleWebhookEvent(event) {
   const gatedFeature = event.type === 'message'
     ? (event.message?.type === 'image' ? 'image_ai' : event.message?.type === 'text' ? commandFeature(event.message.text.trim()) : null)
     : event.type === 'postback'
-      ? (event.postback?.data?.startsWith('imagechoice:') ? 'image_ai' : event.postback?.data?.startsWith('mbitems:') ? 'medbase_lookup' : event.postback?.data?.startsWith('leavealias:') ? 'leave_autoreg' : null)
+      ? (event.postback?.data?.startsWith('imagechoice:') ? 'image_ai' : event.postback?.data?.startsWith('mbitems:') ? 'medbase_lookup' : event.postback?.data?.startsWith('leavealias:') ? 'leave_autoreg' : event.postback?.data?.startsWith(ABROAD_POSTBACK) ? 'travel' : null)
       : null;
   if (gatedFeature && !featureEnabled(sourceIdForGate, gatedFeature)) {
     if (gatedFeature === 'image_ai') cancelImages(sourceIdForGate, event.source.userId);
@@ -1076,6 +1083,11 @@ export async function handleWebhookEvent(event) {
     if (!featureEnabled(sourceId, 'travel') || !featureEnabled(sourceId, 'leave_autoreg')) return;
     const result = leaveAliasPostback(event.postback.data, event.source, travelLiffUrl());
     if (!result.silent) await replyMessage(event.replyToken, result);
+    return;
+  }
+
+  if (event.type === 'postback' && event.postback?.data?.startsWith(ABROAD_POSTBACK)) {
+    await replyMessage(event.replyToken, await abroadPostback(event.postback.data, event.source, { travelUrl: travelLiffUrl(), lookupName: memberName(event.source) }));
     return;
   }
 
@@ -1137,6 +1149,17 @@ export async function handleWebhookEvent(event) {
     if (message.type === 'text') {
       const text = message.text.trim();
       const sourceId = event.source.groupId || event.source.roomId || event.source.userId;
+
+      // Kept 7 days so 「登記出國」 can read the message someone replies to.
+      if (event.source.type === 'group' && message.id && featureEnabled(sourceId, 'travel')) {
+        db.line_text_messages.save({ id: message.id, groupId: sourceId, userId: event.source.userId, text: message.text, mention: message.mention });
+      }
+      if (text === ABROAD_COMMAND) {
+        await replyMessage(event.replyToken, await abroadCommandReply(
+          { message, source: event.source, today: todayInTaipei(new Date(event.timestamp || Date.now())) },
+          { travelUrl: travelLiffUrl(), lookupName: memberName(event.source) }));
+        return;
+      }
 
       const announcement = event.source.type === 'group' && message.id ? allAnnouncement(message) : null;
       if (announcement) {
